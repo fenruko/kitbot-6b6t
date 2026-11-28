@@ -9,6 +9,8 @@ const { Vec3 } = require('vec3')
 const { pickTarget, isNaked } = require('./targets')
 const { shortfalls, bestSword } = require('./gear')
 const { createFly } = require('./fly')
+const { createPath } = require('./path')
+const { patrolPoints } = require('./patrol')
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 const UP = new Vec3(0, 1, 0)
@@ -25,7 +27,7 @@ const fresh = () => ({
   recent: []
 })
 
-function createHunt ({ connection, world, actions, survival, state, config, log, tell, canStart = () => true }) {
+function createHunt ({ connection, world, actions, survival, state, config, log, tell, canStart = () => true, pollMs = 15000, settleMs = 1500 }) {
   const cfg = config.ktk
   // One object for the whole run: loops hold on to it, so it must never be replaced.
   const data = () => {
@@ -60,6 +62,12 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
   // After a restart, a hunt that was out at spawn is wound down where the bot is now.
   if (['teleporting', 'hunting'].includes(data().phase)) data().enabled = false
 
+  const waypoints = patrolPoints({ half: cfg.area / 2, spacing: cfg.sweep, cx: cfg.center[0], cz: cfg.center[1] })
+  let leg = 0
+  let mendBlockedUntil = 0
+  let lastScanAt = 0
+
+  const path = createPath({ connection, log })
   const fly = createFly({
     connection, survival, log, speed: cfg.speed,
     onFlightTime: (ms) => { data().stats.flightMs += ms }
@@ -186,40 +194,34 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
     `KTK needs: ${lack.join(', ')}. Throw it at me, loose or in a shulker, and I carry on by myself.` +
     (haveChest ? '' : ' There is no ender chest in reach: place one next to me, so I can keep my gear between hunts.')
 
-  function findEnderChestSafe () {
-    try { return findEnderChest() } catch { return null }
-  }
-
-  function safeMissing () {
-    try { return missing() } catch { return null } // null: not connected
-  }
-
   // ---- stages -------------------------------------------------------------
 
   const steps = {
     async stocking () {
-      // Gear reaches the bot by being thrown at it. Shulkers are opened.
-      await unpackShulkers()
-      // The ender chest holds whatever the bot stashed earlier. Its contents belong to the
-      // bot's account, so any ender chest block opens the same stash: use one in reach, or
-      // place one from the inventory.
+      // 1. The ender chest first: whatever the bot stashed on earlier hunts. Its contents belong to
+      //    the bot's account, so any ender chest block opens the same stash: use one in reach, or
+      //    place one from the inventory.
       let chest = findEnderChest()
       if (!chest && bot().inventory.items().some(i => i.name === 'ender_chest')) {
         chest = await placeEnderChest().catch((e) => { log('could not place an ender chest here: ' + e.message); return null })
       }
       if (chest) {
         const left = await moveAll(chest, 'out')
-        if (left) log(`${left} item(s) stayed in the ender chest (inventory full)`)
-        await unpackShulkers()
+        log('KTK: checked the ender chest' + (left ? `, ${left} item(s) stayed in it (inventory full)` : ''))
+      } else {
+        log('KTK: no ender chest in reach, using what I carry')
       }
-      await sleep(1500) // let armour and the totem go on
+      // 2. Then whatever was thrown at the bot: shulkers are opened (also the ones from the chest).
+      await unpackShulkers()
+      // 3. Anything still missing is asked for below.
+      await sleep(settleMs) // let armour and the totem go on
       const lack = missing()
       if (lack.length) {
         if (Date.now() - lastNotice > 10 * 60000) {
           lastNotice = Date.now()
           say(needsText(lack, !!chest))
         }
-        await sleep(15000)
+        await sleep(pollMs)
         return
       }
       data().phase = 'teleporting'
@@ -252,22 +254,28 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
     async hunting () {
       const d = data()
       let lastReport = 0
+      let cannotFly = 0
       while (d.enabled) {
-        const b = bot()
-        const ignore = new Set([config.username, config.owner, cfg.spawnBot, ...cfg.ignore, ...state.data.whitelist].map(lower))
-        const scan = pickTarget(b.players, { me: b.entity, ignore, seen, now: Date.now(), maxRange: cfg.maxRange })
-        lastScan = scan
-        if (!scan.target) {
-          if (Date.now() - lastReport > 5 * 60000) { lastReport = Date.now(); log(`KTK: no naked players in range (${scan.armoured} armoured)`) }
-          if (b.entity.elytraFlying) await fly.land().catch(() => {})
-          await sleep(500)
+        if (await maybeMend()) continue
+        const scan = scanTargets()
+        if (scan.target) {
+          cannotFly = 0
+          await engage(scan.target)
+          d.stats.huntingMs += Date.now() - huntingSince
+          huntingSince = Date.now()
           continue
         }
-        await engage(scan.target)
-        d.stats.huntingMs += Date.now() - huntingSince
-        huntingSince = Date.now()
-        const left = fly.wear()
-        if (left > 0 && left < 150) await mend()
+        if (Date.now() - lastReport > 5 * 60000) {
+          lastReport = Date.now()
+          log(`KTK: patrolling, leg ${leg + 1}/${waypoints.length}, no naked players in range (${scan.armoured} armoured)`)
+        }
+        const result = await patrolLeg()
+        if (result === 'cannot-fly') {
+          if (++cannotFly > 12) throw new Error('cannot take off anywhere')
+          await unstick()
+        } else {
+          cannotFly = 0
+        }
       }
     },
 
@@ -294,6 +302,60 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
       state.save()
       say('KTK off. Gear is in the ender chest.')
     }
+  }
+
+  // ---- patrol, mending, getting unstuck -----------------------------------
+
+  function scanTargets () {
+    const b = bot()
+    const ignore = new Set([config.username, config.owner, cfg.spawnBot, ...cfg.ignore, ...state.data.whitelist].map(lower))
+    lastScan = pickTarget(b.players, { me: b.entity, ignore, seen, now: Date.now(), maxRange: cfg.maxRange })
+    lastScanAt = Date.now()
+    return lastScan
+  }
+
+  // Flies toward the next patrol corner, at cruising height. Stops early when a target shows up.
+  async function patrolLeg () {
+    const d = data()
+    const corner = waypoints[leg]
+    const goal = new Vec3(corner.x, cfg.altitude, corner.z)
+    const result = await fly.flyToward(() => goal, {
+      stopWithin: 40,
+      maxMs: 4 * 60000,
+      cancelled: () => !d.enabled || (Date.now() - lastScanAt > 400 && !!scanTargets().target)
+    })
+    if (result === 'arrived') leg = (leg + 1) % waypoints.length
+    return result
+  }
+
+  // The wings will not open here. Get down, and out of any roofed or walled-in spot.
+  async function unstick () {
+    await fly.land().catch(() => {})
+    if (path.roofed()) {
+      log('KTK: closed in, digging out')
+      await path.breakOut().catch((e) => log('break out: ' + e.message))
+    } else {
+      const here = bot().entity.position
+      const away = here.offset((Math.random() - 0.5) * 30, 0, (Math.random() - 0.5) * 30)
+      await path.goNear(away, 3, 15000).catch((e) => log('walk: ' + e.message))
+    }
+  }
+
+  // Mends the elytra with experience bottles once it is under 40% worn out. Returns true if it did.
+  async function maybeMend () {
+    const left = fly.wear()
+    if (!left) return false
+    const bottles = bot().inventory.items().some(i => i.name === 'experience_bottle')
+    if (left < fly.maxWear() * 0.4 && bottles && Date.now() >= mendBlockedUntil) {
+      await mend()
+      return true
+    }
+    if (left < 60 && !bottles) {
+      const d = data()
+      d.enabled = false
+      say('KTK: my elytra is nearly broken and I have no experience bottles. Stopping.')
+    }
+    return false
   }
 
   // ---- the hunt itself ----------------------------------------------------
@@ -332,38 +394,41 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
     data().stats.hits++
   }
 
-  // On the ground: run straight at the target.
+  // On the ground: path to the target, digging through anything in the way.
   async function walkAt (entity) {
-    const b = bot()
-    for (const until = Date.now() + 1500; Date.now() < until; await sleep(50)) {
-      const p = b.entity.position
-      await b.lookAt(entity.position.offset(0, 1.6, 0), true)
-      b.setControlState('forward', true)
-      b.setControlState('sprint', true)
-      b.setControlState('jump', entity.position.y - p.y > 0.6 || b.entity.isCollidedHorizontally)
-      if (p.distanceTo(entity.position) <= 3) break
-    }
-    b.clearControlStates()
+    await path.follow(entity, 1500, 1.5).catch((e) => log('walk: ' + e.message))
   }
 
-  // Throw experience bottles at our feet to mend the worn gear.
+  // Land, then throw experience bottles at our feet until the elytra is mended or they run out.
   async function mend () {
     const b = bot()
-    const bottles = b.inventory.items().find(i => i.name === 'experience_bottle')
-    if (!bottles) return
-    if (!await fly.land().catch(() => false)) return
-    log('KTK: mending gear with experience bottles')
+    const max = fly.maxWear()
+    const before = fly.wear()
+    if (!await fly.land().catch(() => false)) { mendBlockedUntil = Date.now() + 30000; return }
+    log(`KTK: mending the elytra (${before}/${max} left)`)
     try {
       await fly.putOnWings() // orbs only repair what is worn
-      await survival.idle()
-      await b.equip(bottles, 'hand')
-      await b.look(b.entity.yaw, -Math.PI / 2, true)
-      for (let i = 0; i < Math.min(12, bottles.count); i++) {
+      for (let n = 0; n < 40 && fly.wear() < max - 12; n++) {
+        const bottles = b.inventory.items().find(i => i.name === 'experience_bottle')
+        if (!bottles) break
+        await survival.idle()
+        if (b.heldItem?.name !== 'experience_bottle') await b.equip(bottles, 'hand')
+        await b.look(b.entity.yaw, -Math.PI / 2, true)
         b.activateItem()
-        await sleep(350)
+        await sleep(400)
       }
+      await sleep(1000) // the last orbs
     } finally {
       survival.setFlying(false)
+    }
+    const after = fly.wear()
+    if (after <= before) {
+      // Orbs only repair gear with Mending. Do not burn the bottles on it again.
+      mendBlockedUntil = Date.now() + 30 * 60000
+      say('KTK: my elytra did not mend. Does it have Mending?')
+    } else {
+      log(`KTK: elytra mended, ${after}/${max} left`)
+      note(`mended the elytra to ${after}/${max}`)
     }
   }
 
@@ -454,10 +519,8 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
     failures = 0
     tpaTries = 0
     note('turned on')
-    const lack = safeMissing()
-    lastNotice = lack?.length ? Date.now() : 0
-    if (lack?.length) return needsText(lack, !!findEnderChestSafe())
-    return 'KTK on: checking what I carry, then off to spawn. !ktk status to follow it.'
+    lastNotice = 0 // so the stocking step reports what is missing right away, after checking the chest
+    return 'KTK on: checking my ender chest, then what I carry. I will tell you if anything is missing.'
   }
 
   function stop (reason = 'owner') {
@@ -477,7 +540,7 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
     try { if (d.phase === 'stocking') lack = missing() } catch { /* not connected */ }
     return `KTK ${d.enabled ? 'ON' : 'off'}, ${d.phase}${d.away ? ' at spawn' : ''}` +
       (lack.length ? `, missing: ${lack.join(', ')}` : '') +
-      (d.phase === 'hunting' ? `, naked in range ${lastScan.naked}, armoured ${lastScan.armoured}` : '')
+      (d.phase === 'hunting' ? `, leg ${leg + 1}/${waypoints.length}, naked in range ${lastScan.naked}, armoured ${lastScan.armoured}` : '')
   }
 
   function statsText () {

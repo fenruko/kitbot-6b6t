@@ -48,6 +48,10 @@ function readConfig (env = process.env) {
       spawnBot: (env.KTK_SPAWN_BOT || '6builders6tools').trim(), // never attacked
       speed: Math.min(3, Math.max(0.3, num('KTK_SPEED', 1.5))), // blocks per tick
       maxRange: num('KTK_RANGE', 128),
+      area: num('KTK_AREA', 5000), // side of the square patrolled around the centre
+      sweep: Math.max(50, num('KTK_SWEEP', 250)), // distance between patrol laps
+      altitude: num('KTK_ALTITUDE', 130),
+      center: (env.KTK_CENTER || '0,0').split(',').map(Number).map(n => Number.isFinite(n) ? n : 0).concat([0, 0]).slice(0, 2),
       ignore: (env.KTK_IGNORE || '').split(',').map(s => s.trim()).filter(Boolean),
       min: parseMin(env.KTK_MIN)
     },

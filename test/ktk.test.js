@@ -148,16 +148,103 @@ test('owner commands !ktk and !hunt, nobody else', () => {
   assert.ok(hunt.enabled())
 })
 
-test('turning it on with missing gear says what to throw at the bot', () => {
-  const inventory = { slots: [], items: () => [] }
-  inventory.slots[10] = { name: 'elytra', count: 1 }
-  inventory.slots[11] = { name: 'netherite_sword', count: 1 }
-  const bot = { inventory, entity: {}, registry: { blocksByName: { ender_chest: { id: 1 } } }, findBlocks: () => [] }
-  const { hunt } = makeHunt({ connection: { onMain: true, bot } })
-  const reply = hunt.command('on')
-  assert.match(reply, /needs: .*ender_chest 0\/1/)
-  assert.match(reply, /armour 0\/4/)
-  assert.doesNotMatch(reply, /elytra|sword/) // it has those
-  assert.match(reply, /Throw it at me/)
-  assert.match(reply, /place one next to me/)
+const { EventEmitter } = require('events')
+const { patrolPoints } = require('../src/ktk/patrol')
+const { roofHeight, nearestOpenSky } = require('../src/ktk/path')
+
+// A bot with an inventory and an ender chest window that shift-click moves items out of.
+function fakeBot ({ carried = [], chest = [] } = {}) {
+  const bot = new EventEmitter()
+  bot.inventory = { slots: new Array(46).fill(null), items: () => bot.inventory.slots.filter((i, s) => i && s >= 9) }
+  carried.forEach((it, n) => { bot.inventory.slots[9 + n] = { ...it } })
+  bot.chest = chest.map(it => ({ ...it }))
+  bot.entity = { position: new Vec3(0, 64, 0) }
+  bot.registry = { blocksByName: { ender_chest: { id: 1 } }, itemsByName: { elytra: { maxDurability: 432 } } }
+  bot.findBlocks = () => [new Vec3(1, 64, 0)]
+  bot.blockAt = () => ({ name: 'ender_chest', position: new Vec3(1, 64, 0) })
+  bot.activateBlock = async () => {
+    const window = {
+      inventoryStart: 27,
+      items: () => bot.chest.map((it, i) => ({ ...it, slot: i })).filter(i => i.count > 0),
+      close () {}
+    }
+    setTimeout(() => bot.emit('windowOpen', window), 0)
+  }
+  bot.clickWindow = async (slot) => {
+    const it = bot.chest[slot]
+    const free = bot.inventory.slots.findIndex((x, s) => !x && s >= 9)
+    bot.inventory.slots[free] = { ...it }
+    it.count = 0
+  }
+  return bot
+}
+
+const FULL_KIT = [item('elytra'), item('diamond_sword'), item('iron_helmet'), item('iron_chestplate'), item('iron_leggings'), item('iron_boots'),
+  item('experience_bottle', 32), item('golden_apple', 8), item('totem_of_undying', 3), item('ender_chest', 1)]
+
+async function runStocking (bot) {
+  const logs = []
+  const { hunt, state, said } = makeHunt({ connection: { onMain: true, bot }, log: (t) => logs.push(t), pollMs: 1, settleMs: 1 })
+  hunt.command('on')
+  await hunt.tick()
+  return { logs, state, said }
+}
+
+test('stocking checks the ender chest first and takes the stashed gear', async () => {
+  const bot = fakeBot({ chest: FULL_KIT })
+  const { logs, state, said } = await runStocking(bot)
+  assert.ok(logs.some(l => /checked the ender chest/.test(l)))
+  assert.strictEqual(state.data.ktk.phase, 'teleporting')
+  assert.ok(bot.inventory.slots.some(i => i?.name === 'elytra'))
+  assert.deepStrictEqual(said, ['KTK stocked up, going to spawn.'])
+})
+
+test('stocking: whatever the chest lacks is covered by what the bot carries, the rest is asked for', async () => {
+  const half = FULL_KIT.filter(i => !/xp|experience|totem|golden/.test(i.name))
+  const bot = fakeBot({ chest: half, carried: [item('totem_of_undying', 2), item('golden_apple', 4)] })
+  const { state, said } = await runStocking(bot)
+  assert.strictEqual(state.data.ktk.phase, 'stocking')
+  assert.strictEqual(said.length, 1)
+  assert.match(said[0], /KTK needs: experience_bottle 0\/16\./)
+  assert.match(said[0], /Throw it at me/)
+  assert.doesNotMatch(said[0], /totem|golden_apple|elytra/)
+  // thrown at the bot afterwards: it carries on by itself
+  bot.inventory.slots[40] = { name: 'experience_bottle', count: 16 }
+  const logs = []
+  const again = makeHunt({ connection: { onMain: true, bot }, log: (t) => logs.push(t), pollMs: 1, settleMs: 1 })
+  again.hunt.command('on')
+  await again.hunt.tick()
+  assert.strictEqual(again.state.data.ktk.phase, 'teleporting')
+})
+
+test('no ender chest in reach: it uses what it carries and says so', async () => {
+  const bot = fakeBot({ carried: FULL_KIT })
+  bot.findBlocks = () => []
+  const logs = []
+  const { hunt, state } = makeHunt({ connection: { onMain: true, bot }, log: (t) => logs.push(t), pollMs: 1, settleMs: 1, actions: { unpack: async () => {} } })
+  hunt.command('on')
+  // it holds an ender chest item, so it tries to place one; that fails in the fake, and it carries on
+  await hunt.tick().catch(() => {})
+  assert.ok(logs.some(l => /could not place an ender chest|no ender chest in reach/.test(l)))
+})
+
+test('patrol: a spiral out and back over the whole area, endlessly', () => {
+  const route = patrolPoints({ half: 2500, spacing: 250 })
+  assert.ok(route.length > 40)
+  assert.strictEqual(Math.max(...route.map(p => Math.abs(p.x))), 2500)
+  assert.ok(route.every(p => Math.abs(p.x) <= 2500 && Math.abs(p.z) <= 2500))
+  assert.deepStrictEqual(route[0], route.at(-1)) // closes the loop, so the cycle never ends
+  const small = patrolPoints({ half: 100, spacing: 250 })
+  assert.ok(small.every(p => Math.abs(p.x) <= 100))
+  const shifted = patrolPoints({ half: 100, spacing: 50, cx: 1000, cz: -500 })
+  assert.ok(shifted.every(p => p.x >= 900 && p.x <= 1100 && p.z >= -600 && p.z <= -400))
+})
+
+test('closed-in spots: finds the roof and the nearest open sky', () => {
+  const roof = (p) => p.y >= 70 && p.y <= 72 && p.x > -5 && p.x < 5
+  assert.strictEqual(roofHeight(roof, new Vec3(0, 64, 0)), 6)
+  assert.strictEqual(roofHeight(roof, new Vec3(20, 64, 0)), 0)
+  const spot = nearestOpenSky(roof, () => 63, new Vec3(0, 64, 0), 12)
+  assert.ok(Math.abs(spot.x) > 5)
+  assert.strictEqual(nearestOpenSky(() => true, () => 63, new Vec3(0, 64, 0), 12), null)
 })

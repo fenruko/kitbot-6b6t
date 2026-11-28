@@ -131,7 +131,9 @@ function createFly ({ connection, survival, log, speed, onFlightTime = () => {} 
     return bot().entity.onGround
   }
 
-  return { flyToward, release, land, takeoff, wear, putOnWings }
+  const maxWear = () => bot().registry.itemsByName.elytra.maxDurability
+
+  return { flyToward, release, land, takeoff, wear, maxWear, putOnWings }
 }
 
 module.exports = { createFly }
