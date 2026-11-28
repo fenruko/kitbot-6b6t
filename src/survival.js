@@ -41,6 +41,7 @@ function createSurvival (connection, log) {
   let eating = null
   let equipping = null
   let flying = false
+  let paused = false
   const live = () => connection.onMain && connection.bot?.entity && connection.bot.isAlive ? connection.bot : null
   // Never move items around while a chest is open or an item is on the cursor.
   const handsFree = (bot) => !bot.currentWindow && !bot.inventory.selectedItem
@@ -54,7 +55,7 @@ function createSurvival (connection, log) {
   // One item move per tick: totem first, then armour.
   function gear () {
     const bot = live()
-    if (!bot || equipping || eating || !handsFree(bot)) return
+    if (paused || !bot || equipping || eating || !handsFree(bot)) return
     if (bot.inventory.slots[OFF_HAND]?.name !== 'totem_of_undying') {
       const spare = bot.inventory.items().find(i => i.name === 'totem_of_undying')
       if (spare) return equip(bot, spare, 'off-hand')
@@ -67,7 +68,7 @@ function createSurvival (connection, log) {
 
   function eat () {
     const bot = live()
-    if (eating || equipping || !bot || !handsFree(bot)) return
+    if (paused || eating || equipping || !bot || !handsFree(bot)) return
     const food = chooseFood(bot, bot.inventory.items())
     if (!food) return
     eating = (async () => {
@@ -82,6 +83,7 @@ function createSurvival (connection, log) {
     busy: () => !!eating,
     idle: async () => { while (eating || equipping) await (eating || equipping) },
     setFlying: (value) => { flying = value },
+    setPaused: (value) => { paused = value },
     stop: () => clearInterval(timer)
   }
 }

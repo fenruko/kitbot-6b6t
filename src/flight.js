@@ -41,12 +41,14 @@ function lavaRisk (isLava, pos, dir) {
 }
 
 // Returns { yaw, pitch, clear }. Safety comes first, heading east second.
-function steer (isBlocked, pos, { cruiseY = 70, descend = false, isLava = () => false } = {}) {
-  const wantPitch = descend ? -0.2 : Math.max(-0.3, Math.min(0.3, (cruiseY - pos.y) / 40))
+// heading: the yaw to prefer (default east). pitch: the pitch to prefer, instead of cruising at cruiseY.
+function steer (isBlocked, pos, { cruiseY = 70, descend = false, isLava = () => false, heading = EAST, pitch: wanted } = {}) {
+  const wantPitch = wanted !== undefined ? Math.max(-0.8, Math.min(0.8, wanted))
+    : descend ? -0.2 : Math.max(-0.3, Math.min(0.3, (cruiseY - pos.y) / 40))
   let best = null
   for (const dy of YAWS) {
     for (const dp of PITCHES) {
-      const yaw = EAST + dy
+      const yaw = heading + dy
       const pitch = Math.max(-0.8, Math.min(0.8, wantPitch + dp))
       const dir = direction(yaw, pitch)
       const clear = clearance(isBlocked, pos, dir)

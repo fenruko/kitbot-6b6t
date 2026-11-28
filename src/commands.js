@@ -67,7 +67,7 @@ function whitelist (command, arg, arg2, state) {
   return state.unallow(name) ? `${name} removed from the whitelist.` : `${name} is not on the whitelist.`
 }
 
-function handle ({ from, command, arg, arg2, whisper }, { state, config, isOwner, stock, carried }) {
+function handle ({ from, command, arg, arg2, whisper }, { state, config, isOwner, stock, carried, hunt }) {
   switch (command) {
     case 'kit': {
       if (state.data.paused) return 'kit delivery is paused.'
@@ -97,6 +97,7 @@ function handle ({ from, command, arg, arg2, whisper }, { state, config, isOwner
     case 'pause': state.data.paused = true; state.save(); return 'paused.'
     case 'resume': state.data.paused = false; state.save(); return 'resumed.'
     case 'allow': case 'unallow': case 'whitelist': case 'wl': return whitelist(command, arg, arg2, state)
+    case 'ktk': case 'hunt': return hunt ? hunt.command(arg) : null
     case 'inv': {
       const items = carried ? carried() : []
       return items.length ? 'carrying: ' + items.join(', ') : 'carrying nothing.'

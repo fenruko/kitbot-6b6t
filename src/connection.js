@@ -103,6 +103,12 @@ class Connection extends EventEmitter {
     })
 
     bot.on('death', () => this.emit('death'))
+    // Items the bot picks up, so thrown gear shulkers can be told from kits.
+    bot.on('playerCollect', (collector, collected) => {
+      if (collector !== bot.entity || collected?.name !== 'item') return
+      const stack = collected.getDroppedItem?.()
+      if (stack) this.emit('collect', stack)
+    })
     // Dimension change: hold physics until the chunks under us exist.
     bot.on('respawn', () => {
       if (session.kind !== 'main') return

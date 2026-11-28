@@ -28,6 +28,7 @@ const { createDelivery } = require('./delivery')
 const { createActions } = require('./actions')
 const { createJourney } = require('./journey')
 const { createSurvival } = require('./survival')
+const { createHunt } = require('./ktk/hunt')
 
 const state = new State(config.dataFile)
 const connection = new Connection(config)
@@ -44,16 +45,28 @@ const delivery = createDelivery({
   world, state, config, tell, log, notifyOwner: (text) => tell(config.owner, text)
 })
 
-const journey = createJourney({ actions: createActions(connection, log, createSurvival(connection, log)), state, config, tell, log })
+const survival = createSurvival(connection, log)
+const actions = createActions(connection, log, survival)
+const journey = createJourney({ actions, state, config, tell, log })
+const hunt = createHunt({ connection, world, actions, survival, state, config, log, tell, canStart: () => journey.done() })
 const SETUP_COMMANDS = new Set(['accept', 'go', 'retry', 'skip', 'setup', 'stage', 'bed'])
-connection.on('death', () => journey.died())
+connection.on('death', () => { journey.died(); hunt.died() })
+// A shulker that lands in the inventory outside a delivery is gear thrown at the bot.
+connection.on('collect', (stack) => { if (!busy && /shulker_box$/.test(stack.name)) hunt.noteGearShulker() })
 
 function respond (request, isOwner) {
   if (isOwner && request.whisper && SETUP_COMMANDS.has(request.command)) return journey.command(request.command)
   if (!journey.done() && request.command === 'kit') return 'still setting up, try later.'
-  return handle(request, { state, config, isOwner, stock: world.stock, carried: world.carried })
+  const reply = handle(request, { state, config, isOwner, stock: world.stock, carried: world.carried, hunt })
+  // Anyone who gets a kit queued while hunting switches the hunt off; the bot stashes its gear first.
+  if (request.command === 'kit' && hunt.active() && (state.position(request.from) || lower(state.data.current?.name) === lower(request.from))) {
+    hunt.stop(`!kit from ${request.from}`)
+    return `${reply} Hunting is stopping first, so it may take a minute.`
+  }
+  return reply
 }
 
+const lower = (s) => String(s || '').toLowerCase()
 let busy = false
 let ready = false
 let updateWanted = false
@@ -88,12 +101,13 @@ connection.on('fatal', (code) => {
 })
 connection.on('line', (line) => {
   delivery.onServerLine(line)
+  hunt.onServerLine(line)
   journey.onServerLine(line)
   // While delivering, keep a record of what the server says so patterns can be added.
   if ((busy || !journey.done()) && !line.includes('»')) log('[server] ' + line)
   // Whitelisted players (and the owner) can /tpa to the bot, e.g. from spawn.
   const incoming = !line.includes('»') && /^(?:\[[^\]]{1,20}\] )?([A-Za-z0-9_]{1,16}) wants to teleport to you\./i.exec(clean(line))
-  if (incoming && journey.done() && !busy) {
+  if (incoming && journey.done() && !busy && !hunt.active()) {
     const who = incoming[1]
     if (who.toLowerCase() === config.owner.toLowerCase() || state.allowed(who)) {
       connection.bot.chat(`/tpy ${who}`)
@@ -125,7 +139,10 @@ async function tick () {
   busy = true
   try {
     if (!journey.done()) return await journey.tick()
-    if (!recovered || (!state.data.paused && world.shulkers())) {
+    if (hunt.active()) return await hunt.tick()
+    // Thrown gear shulkers go into the ender chest, if one is within reach. Otherwise they are kept.
+    if (recovered && !state.data.current && hunt.gearShulkers() > 0) await hunt.storeShulkers()
+    if (!recovered || (!state.data.paused && world.shulkers() > hunt.gearShulkers())) {
       state.recover()
       // Never carry a leftover kit into the next job.
       if (world.shulkers() && !await delivery.reset()) {

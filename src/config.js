@@ -1,6 +1,7 @@
 'use strict'
 const fs = require('fs')
 const path = require('path')
+const { parseMin } = require('./ktk/gear')
 
 const ROOT = path.join(__dirname, '..')
 
@@ -41,6 +42,15 @@ function readConfig (env = process.env) {
     tpaDeniedPattern: regex('TPA_DENIED_PATTERN'),
     servers: (env.SERVERS || 'alt.6b6t.org,alt4.6b6t.org,alt5.6b6t.org,alt2.6b6t.org,alt3.6b6t.org')
       .split(',').map(s => s.trim()).filter(Boolean),
+    // Project KTK (Kill The Weak), the hunting mode
+    ktk: {
+      spawnCommand: (env.KTK_SPAWN_COMMAND || '/spawn').trim(),
+      spawnBot: (env.KTK_SPAWN_BOT || '6builders6tools').trim(), // never attacked
+      speed: Math.min(3, Math.max(0.3, num('KTK_SPEED', 1.5))), // blocks per tick
+      maxRange: num('KTK_RANGE', 128),
+      ignore: (env.KTK_IGNORE || '').split(',').map(s => s.trim()).filter(Boolean),
+      min: parseMin(env.KTK_MIN)
+    },
     whitelistOnly: bool('WHITELIST_ONLY', false),
     // Items the bot may lose to /kill. Anything else it carries makes it return with /home.
     expendable: new RegExp(env.EXPENDABLE || '^(elytra|firework_rocket|obsidian|flint_and_steel|(wooden|stone|iron|golden|diamond|netherite)_pickaxe)$', 'i'),
