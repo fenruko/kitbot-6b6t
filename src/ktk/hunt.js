@@ -181,13 +181,32 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
     say('KTK: I died while hunting and lost my gear. Hunting is off. Restock the ender chest.')
   }
 
+  // What to tell the owner when something is missing.
+  const needsText = (lack, haveChest) =>
+    `KTK needs: ${lack.join(', ')}. Throw it at me, loose or in a shulker, and I carry on by myself.` +
+    (haveChest ? '' : ' There is no ender chest in reach: place one next to me, so I can keep my gear between hunts.')
+
+  function findEnderChestSafe () {
+    try { return findEnderChest() } catch { return null }
+  }
+
+  function safeMissing () {
+    try { return missing() } catch { return null } // null: not connected
+  }
+
   // ---- stages -------------------------------------------------------------
 
   const steps = {
     async stocking () {
+      // Gear reaches the bot by being thrown at it. Shulkers are opened.
       await unpackShulkers()
-      const chest = findEnderChest()
-      if (!chest && missing().length) throw new Error('no ender chest within reach. Place one next to my bed')
+      // The ender chest holds whatever the bot stashed earlier. Its contents belong to the
+      // bot's account, so any ender chest block opens the same stash: use one in reach, or
+      // place one from the inventory.
+      let chest = findEnderChest()
+      if (!chest && bot().inventory.items().some(i => i.name === 'ender_chest')) {
+        chest = await placeEnderChest().catch((e) => { log('could not place an ender chest here: ' + e.message); return null })
+      }
       if (chest) {
         const left = await moveAll(chest, 'out')
         if (left) log(`${left} item(s) stayed in the ender chest (inventory full)`)
@@ -198,7 +217,7 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
       if (lack.length) {
         if (Date.now() - lastNotice > 10 * 60000) {
           lastNotice = Date.now()
-          say('KTK waiting, I am missing: ' + lack.join(', '))
+          say(needsText(lack, !!chest))
         }
         await sleep(15000)
         return
@@ -435,7 +454,10 @@ function createHunt ({ connection, world, actions, survival, state, config, log,
     failures = 0
     tpaTries = 0
     note('turned on')
-    return 'KTK on: stocking up first. !ktk status to follow it.'
+    const lack = safeMissing()
+    lastNotice = lack?.length ? Date.now() : 0
+    if (lack?.length) return needsText(lack, !!findEnderChestSafe())
+    return 'KTK on: checking what I carry, then off to spawn. !ktk status to follow it.'
   }
 
   function stop (reason = 'owner') {

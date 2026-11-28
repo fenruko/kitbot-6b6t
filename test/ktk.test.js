@@ -93,7 +93,7 @@ function makeHunt (extra = {}) {
 test('on, off, stats and the kit rule', () => {
   const { hunt, state } = makeHunt()
   assert.match(hunt.command('status'), /off/)
-  assert.match(hunt.command('on'), /stocking/)
+  assert.match(hunt.command('on'), /KTK on/)
   assert.ok(hunt.enabled() && hunt.active())
   assert.match(hunt.command('on'), /already on/)
   assert.match(hunt.command('off'), /stopping/)
@@ -142,8 +142,22 @@ test('a hunt left running by a restart is wound down, stats survive', () => {
 test('owner commands !ktk and !hunt, nobody else', () => {
   const { hunt, state } = makeHunt()
   const run = (line, owner) => handle(parseLine(line), { state, config, isOwner: owner, stock: () => 1, hunt })
-  assert.match(run('Boss whispers: !ktk on', true), /stocking/)
+  assert.match(run('Boss whispers: !ktk on', true), /KTK on/)
   assert.match(run('Boss whispers: !hunt status', true), /ON/)
   assert.strictEqual(run('Mallory whispers: !ktk off', false), null)
   assert.ok(hunt.enabled())
+})
+
+test('turning it on with missing gear says what to throw at the bot', () => {
+  const inventory = { slots: [], items: () => [] }
+  inventory.slots[10] = { name: 'elytra', count: 1 }
+  inventory.slots[11] = { name: 'netherite_sword', count: 1 }
+  const bot = { inventory, entity: {}, registry: { blocksByName: { ender_chest: { id: 1 } } }, findBlocks: () => [] }
+  const { hunt } = makeHunt({ connection: { onMain: true, bot } })
+  const reply = hunt.command('on')
+  assert.match(reply, /needs: .*ender_chest 0\/1/)
+  assert.match(reply, /armour 0\/4/)
+  assert.doesNotMatch(reply, /elytra|sword/) // it has those
+  assert.match(reply, /Throw it at me/)
+  assert.match(reply, /place one next to me/)
 })

@@ -4,7 +4,7 @@ const PIECES = ['helmet', 'chestplate', 'leggings', 'boots']
 const SWORDS = ['wooden', 'golden', 'stone', 'iron', 'diamond', 'netherite']
 
 const DEFAULT_MIN = {
-  ender_chest: 2, // one is placed at spawn when stopping
+  ender_chest: 1, // carried, and placed at spawn when stopping
   elytra: 1,
   sword: 1,
   armour: 4, // a full set, worn or carried
